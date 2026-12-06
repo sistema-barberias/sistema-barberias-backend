@@ -411,6 +411,14 @@ router.put('/:id', async (req, res) => {
       });
     }
 
+    // HU-13: No permitir modificar citas que ya fueron atendidas
+    if (cita.estado === 'Atendida') {
+      return res.status(409).json({
+        mensaje: 'No puedes modificar una cita que ya fue atendida'
+      });
+    }
+
+    // Validar que la cita todavía pueda modificarse
     if (!cita.puede_modificar) {
       return res.status(400).json({
         mensaje: cita.estado === 'Cancelada'
@@ -418,6 +426,7 @@ router.put('/:id', async (req, res) => {
           : 'No puedes modificar una cita que ya pasó'
       });
     }
+
 
     const { problema, valores } = await prepararReserva(req.body);
 
