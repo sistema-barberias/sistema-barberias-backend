@@ -2,14 +2,15 @@ import express from 'express';
 import pool from '../config/database.js';
 import {
   verificarToken,
-  soloCliente
+  soloCliente,
+  soloAdministrador
 } from '../middlewares/auth.middleware.js';
 
 const router = express.Router();
 
 // Las citas las reserva y gestiona el propio cliente (HU-11 y HU-12).
 // Cada cliente solo ve y modifica sus citas: todas las consultas filtran por req.usuario.
-router.use(verificarToken, soloCliente);
+
 
 // Cada cuántos minutos se ofrece una hora de inicio dentro del horario del barbero
 const INTERVALO_TURNOS = 30;
@@ -244,6 +245,101 @@ const responderError = (res, error, accion) => {
   });
 };
 
+// =====================================================
+// CITAS DEL ADMINISTRADOR (SPRINT 4)
+// =====================================================
+
+// Consultar todas las citas para el panel administrativo
+router.get(
+  '/admin',
+  verificarToken,
+  soloAdministrador,
+  async (req, res) => {
+    try {
+      const resultado = await pool.query(`
+        SELECT
+          c.id_cita,
+          cl.nombre AS cliente,
+          b.nombre AS barbero,
+          s.nombre AS servicio,
+          s.precio,
+          to_char(c.fecha, 'YYYY-MM-DD') AS fecha,
+          to_char(c.hora_inicio, 'HH24:MI') AS hora_inicio,
+          to_char(c.hora_fin, 'HH24:MI') AS hora_fin,
+          c.estado
+        FROM citas c
+        JOIN usuarios cl ON cl.id_usuario = c.id_cliente
+        JOIN usuarios b ON b.id_usuario = c.id_barbero
+        JOIN servicios s ON s.id_servicio = c.id_servicio
+        ORDER BY c.fecha DESC, c.hora_inicio DESC
+      `);
+
+      return res.status(200).json({
+        citas: resultado.rows
+      });
+
+    } catch (error) {
+      return responderError(res, error, 'consultando todas las citas');
+    }
+  }
+);
+
+
+// Marcar una cita como atendida
+router.patch(
+  '/admin/:id/atendida',
+  verificarToken,
+  soloAdministrador,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!idValido(id)) {
+        return res.status(400).json({
+          mensaje: 'El identificador de la cita no es válido'
+        });
+      }
+
+      const resultado = await pool.query(
+        `UPDATE citas
+         SET estado = 'Atendida'
+         WHERE id_cita = $1
+           AND estado = 'Reservada'
+         RETURNING id_cita, estado`,
+        [Number(id)]
+      );
+
+      if (resultado.rows.length === 0) {
+        const existente = await pool.query(
+          'SELECT estado FROM citas WHERE id_cita = $1',
+          [Number(id)]
+        );
+
+        if (existente.rows.length === 0) {
+          return res.status(404).json({
+            mensaje: 'La cita no existe'
+          });
+        }
+
+        return res.status(409).json({
+          mensaje: `No se puede marcar como atendida. Estado actual: ${existente.rows[0].estado}`
+        });
+      }
+
+      return res.status(200).json({
+        mensaje: 'La cita fue marcada como atendida correctamente',
+        cita: resultado.rows[0]
+      });
+
+    } catch (error) {
+      return responderError(res, error, 'marcando cita como atendida');
+    }
+  }
+);
+
+
+// Desde aquí, las rutas restantes son exclusivas para clientes.
+router.use(verificarToken, soloCliente);
 
 // =====================================================
 // MIS CITAS (HU-12)
