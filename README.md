@@ -40,6 +40,7 @@ El frontend busca el backend en `http://localhost:3000` por defecto, así que no
 | El frontend dice "No se pudo conectar con el servidor" | El backend no está corriendo, o está en otro puerto. |
 | `EADDRINUSE: address already in use :::3000` | Ya hay un servidor en el puerto 3000. Ciérralo o cambia `PORT` en el `.env`. |
 | Al iniciar sesión: "Error de configuración del servidor" | Falta `JWT_SECRET` en el `.env` (ver `.env.example`). |
+| `tenant/user postgres.xxxx not found` | El proyecto de Supabase está pausado (pasa tras unos días sin uso en el plan gratuito). Su dueño debe entrar a supabase.com y pulsar **Restore project**. |
 
 ## Autenticación
 
@@ -99,10 +100,12 @@ justo cuando termina otro sí se permite.
 
 ## Endpoints de citas (`/api/citas`)
 
-> **Antes de usarlas**, crea la tabla: Supabase → SQL Editor → pega [`database/citas.sql`](database/citas.sql) → Run.
-> Mientras no exista, estas rutas responden `503` con el mensaje "Las citas aún no están habilitadas".
+> En la base del equipo ya están aplicados [`database/citas.sql`](database/citas.sql) y
+> [`database/atencion-y-pagos.sql`](database/atencion-y-pagos.sql). En otra base de datos, ejecútalos en ese orden:
+> Supabase → SQL Editor → pegar el archivo → Run. Mientras falten, estas rutas responden `503` diciendo qué archivo aplicar.
 
-Todas son solo para usuarios con rol **Cliente** (HU-11 y HU-12), y cada cliente solo ve y cambia **sus** citas.
+Las rutas de esta tabla son solo para usuarios con rol **Cliente** (HU-11 y HU-12), y cada cliente solo ve y cambia **sus** citas.
+Las del administrador están más abajo.
 
 | Método | Ruta | Para qué |
 | --- | --- | --- |
@@ -114,6 +117,25 @@ Todas son solo para usuarios con rol **Cliente** (HU-11 y HU-12), y cada cliente
 | `PATCH` | `/:id/cancelar` | Cancelar (HU-12). No se borra: queda `Cancelada` y la hora vuelve a estar libre. |
 
 Reglas: la cita debe ser futura y caber completa (según la duración del servicio) dentro de un horario del barbero
-ese día; el barbero y el servicio deben estar activos. Ni el barbero ni el cliente pueden tener dos citas reservadas
-que se crucen: la base de datos lo impide y la API responde `409`. Las horas se ofrecen cada 30 minutos.
-Solo se pueden modificar o cancelar citas reservadas que aún no han pasado.
+ese día; el barbero y el servicio deben estar activos. Ni el barbero ni el cliente pueden tener dos citas que se crucen
+(las canceladas no cuentan): la base de datos lo impide y la API responde `409`. Las horas se ofrecen cada 30 minutos.
+Solo se pueden modificar o cancelar citas reservadas que aún no han pasado; una cita **atendida** responde `409` (HU-13).
+
+### Citas del administrador (`/api/citas/admin`)
+
+Todas son **Admin** (Sprint 4).
+
+| Método | Ruta | Para qué |
+| --- | --- | --- |
+| `GET` | `/admin` | Citas de todos los clientes, las más recientes primero. Cada una trae `pago` (o `null`), `puede_atender` y `puede_pagar`. |
+| `PATCH` | `/admin/:id/atendida` | Marcar como atendida (HU-14). Antes verifica que exista (`404`) y esté reservada (`409`) (HU-15). |
+| `POST` | `/admin/:id/pago` | Registrar el pago (HU-16): `valor` y `metodo_pago` (`Efectivo`, `Tarjeta` o `Transferencia`). |
+
+Reglas:
+
+- Una cita se marca como atendida a partir del día de la cita (no antes). Desde ese momento ya no se puede modificar,
+  cancelar ni borrar (HU-13): la API responde `409` y, además, la base de datos lo impide con el trigger
+  `cita_atendida_no_se_modifica`. Una cita atendida sigue ocupando su horario.
+- El pago solo se registra para una cita atendida, una sola vez (`409` si ya tiene), y el `valor` debe ser
+  exactamente el precio del servicio (sin separador de miles; se admiten hasta 2 decimales). Se guarda qué
+  administrador lo registró y cuándo.

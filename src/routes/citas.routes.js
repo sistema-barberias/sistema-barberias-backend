@@ -10,7 +10,8 @@ const router = express.Router();
 
 // Las citas las reserva y gestiona el propio cliente (HU-11 y HU-12).
 // Cada cliente solo ve y modifica sus citas: todas las consultas filtran por req.usuario.
-
+// El administrador (rutas /admin) las marca como atendidas (HU-13 a HU-15) y registra su pago (HU-16);
+// esas rutas necesitan database/atencion-y-pagos.sql.
 
 // Cada cuántos minutos se ofrece una hora de inicio dentro del horario del barbero
 const INTERVALO_TURNOS = 30;
@@ -41,6 +42,20 @@ const diaSemana = (fecha) => new Date(`${fecha}T00:00`).getDay() || 7;
 
 // ¿Ya pasó esa fecha y hora? Se usa la hora local del servidor
 const yaPaso = (fecha, hora) => new Date(`${fecha}T${hora}`) <= new Date();
+
+// Fecha de hoy con la hora local del servidor, en formato "AAAA-MM-DD"
+const hoyLocal = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+// HU-16: formas de pago aceptadas y valor de dinero sin separador de miles (hasta 2 decimales)
+const METODOS_PAGO = ['Efectivo', 'Tarjeta', 'Transferencia'];
+const REGEX_VALOR = /^\d+(\.\d{1,2})?$/;
+
+// Los valores de dinero se comparan en centavos para no tener problemas con los decimales
+const aCentavos = (valor) => Math.round(Number(valor) * 100);
+const formatoPrecio = (valor) => `$${Number(valor).toLocaleString('es-CO')}`;
 
 // Columnas de una cita con los nombres del barbero y del servicio
 const SELECT_CITA = `
@@ -96,13 +111,14 @@ const calcularTurnos = async ({ idBarbero, fecha, duracion, idCliente, idCitaExc
   );
 
   // Citas que ocupan tiempo ese día: las del barbero y las del propio cliente.
+  // Las atendidas también ocupan (HU-13); solo las canceladas dejan la hora libre.
   // Al modificar una cita, esa misma no cuenta como ocupada.
   const ocupadas = await pool.query(
     `SELECT to_char(hora_inicio, 'HH24:MI') AS hora_inicio,
             to_char(hora_fin, 'HH24:MI') AS hora_fin
      FROM citas
      WHERE fecha = $1::date
-       AND estado = 'Reservada'
+       AND estado <> 'Cancelada'
        AND (id_barbero = $2 OR id_cliente = $3)
        AND (id_cita IS DISTINCT FROM $4::int4 OR id_cliente <> $3)`,
     [fecha, idBarbero, idCliente, idCitaExcluida]
@@ -200,12 +216,17 @@ const prepararReserva = async ({ id_barbero, id_servicio, fecha, hora_inicio }) 
 // Traduce los errores de la base de datos a un mensaje claro.
 // Devuelve { codigo, mensaje }, o null si el error es otro (se trata como error interno).
 const errorDeBaseDeDatos = (error) => {
-  // 42P01 = la tabla citas todavía no se ha creado en la base de datos
+  // 42P01 = falta una tabla en la base de datos (citas o pagos)
   if (error.code === '42P01') {
-    return {
-      codigo: 503,
-      mensaje: 'Las citas aún no están habilitadas: falta crear la tabla "citas" (database/citas.sql)'
-    };
+    return /pagos/.test(error.message)
+      ? {
+        codigo: 503,
+        mensaje: 'Los pagos aún no están habilitados: falta aplicar database/atencion-y-pagos.sql'
+      }
+      : {
+        codigo: 503,
+        mensaje: 'Las citas aún no están habilitadas: falta crear la tabla "citas" (database/citas.sql)'
+      };
   }
 
   // 23P01 = una restricción de no superposición rechazó la cita
@@ -215,9 +236,22 @@ const errorDeBaseDeDatos = (error) => {
       : { codigo: 409, mensaje: 'El barbero ya tiene una cita en ese horario. Elige otra hora' };
   }
 
+  // 23001 = la base de datos no deja cambiar una cita atendida (HU-13).
+  // Pasa si el administrador la marcó como atendida justo mientras el cliente la modificaba.
+  if (error.code === '23001') {
+    return { codigo: 409, mensaje: 'La cita ya fue atendida y no se puede modificar' };
+  }
+
+  // 23505 = otro administrador registró el pago de esa cita al mismo tiempo (HU-16)
+  if (error.code === '23505' && error.constraint === 'pago_unico_por_cita') {
+    return { codigo: 409, mensaje: 'Esta cita ya tiene un pago registrado' };
+  }
+
   // 23514 = no cumple una regla de la tabla
   if (error.code === '23514') {
-    return { codigo: 400, mensaje: 'La cita no cumple las reglas: revisa la fecha y la hora' };
+    return String(error.constraint).startsWith('pago_')
+      ? { codigo: 400, mensaje: 'El pago no cumple las reglas: revisa el valor y el método' }
+      : { codigo: 400, mensaje: 'La cita no cumple las reglas: revisa la fecha y la hora' };
   }
 
   // 23503 = el barbero o el servicio no existe
@@ -249,33 +283,129 @@ const responderError = (res, error, accion) => {
 // CITAS DEL ADMINISTRADOR (SPRINT 4)
 // =====================================================
 
-// Consultar todas las citas para el panel administrativo
+// Cita vista por el administrador: cliente, barbero, servicio y pago (si ya tiene)
+const SELECT_CITA_ADMIN = `
+  SELECT
+    c.id_cita,
+    cl.nombre AS cliente,
+    cl.telefono AS telefono_cliente,
+    b.nombre AS barbero,
+    s.nombre AS servicio,
+    s.precio,
+    to_char(c.fecha, 'YYYY-MM-DD') AS fecha,
+    to_char(c.hora_inicio, 'HH24:MI') AS hora_inicio,
+    to_char(c.hora_fin, 'HH24:MI') AS hora_fin,
+    c.estado,
+    p.id_pago,
+    p.valor AS valor_pago,
+    p.metodo_pago,
+    p.fecha_pago
+  FROM citas c
+  JOIN usuarios cl ON cl.id_usuario = c.id_cliente
+  JOIN usuarios b ON b.id_usuario = c.id_barbero
+  JOIN servicios s ON s.id_servicio = c.id_servicio
+  LEFT JOIN pagos p ON p.id_cita = c.id_cita`;
+
+// Agrupa los datos del pago y agrega qué puede hacer el administrador con la cita
+const formatearCitaAdmin = ({ id_pago, valor_pago, metodo_pago, fecha_pago, ...cita }) => ({
+  ...cita,
+  // fecha_pago es un instante exacto (con zona horaria): el frontend lo muestra en hora local
+  pago: id_pago ? { id_pago, valor: valor_pago, metodo_pago, fecha_pago } : null,
+  // HU-14: se marca como atendida una cita reservada, a partir del día de la cita
+  puede_atender: cita.estado === 'Reservada' && cita.fecha <= hoyLocal(),
+  // HU-16: se paga una cita atendida que todavía no tiene pago
+  puede_pagar: cita.estado === 'Atendida' && !id_pago
+});
+
+const buscarCitaAdmin = async (idCita) => {
+  const resultado = await pool.query(`${SELECT_CITA_ADMIN} WHERE c.id_cita = $1`, [Number(idCita)]);
+  return resultado.rows[0] ? formatearCitaAdmin(resultado.rows[0]) : null;
+};
+
+// HU-15: verifica que la cita exista y se pueda marcar como atendida.
+// Devuelve { codigo, mensaje } con el problema, o null si se puede.
+const problemaParaAtender = (cita) => {
+  if (!cita) {
+    return { codigo: 404, mensaje: 'La cita no existe' };
+  }
+
+  if (cita.estado === 'Atendida') {
+    return { codigo: 409, mensaje: 'La cita ya fue marcada como atendida' };
+  }
+
+  if (cita.estado === 'Cancelada') {
+    return { codigo: 409, mensaje: 'La cita fue cancelada: no se puede marcar como atendida' };
+  }
+
+  // HU-14: el servicio se presta el día de la cita; antes no se puede dar por atendida
+  if (!cita.puede_atender) {
+    return {
+      codigo: 400,
+      mensaje: `La cita es del ${cita.fecha}: solo se puede marcar como atendida a partir de ese día`
+    };
+  }
+
+  return null;
+};
+
+// HU-16: verifica que la cita se pueda pagar y que el valor y el método sean correctos.
+// Devuelve { codigo, mensaje } con el problema, o null si se puede registrar el pago.
+const problemaParaPagar = (cita, valor, metodoPago) => {
+  if (!cita) {
+    return { codigo: 404, mensaje: 'La cita no existe' };
+  }
+
+  if (cita.estado === 'Reservada') {
+    return {
+      codigo: 409,
+      mensaje: 'Primero marca la cita como atendida: el pago corresponde a un servicio realizado'
+    };
+  }
+
+  if (cita.estado === 'Cancelada') {
+    return { codigo: 409, mensaje: 'La cita fue cancelada: no se puede registrar un pago' };
+  }
+
+  if (cita.pago) {
+    return { codigo: 409, mensaje: 'Esta cita ya tiene un pago registrado' };
+  }
+
+  if (valor === undefined || valor === null || String(valor).trim() === '') {
+    return { codigo: 400, mensaje: 'Ingresa el valor del pago' };
+  }
+
+  if (!REGEX_VALOR.test(String(valor).trim()) || aCentavos(valor) <= 0) {
+    return { codigo: 400, mensaje: 'El valor del pago debe ser un número mayor que cero' };
+  }
+
+  // HU-16: el valor debe corresponder al precio del servicio realizado
+  if (aCentavos(valor) !== aCentavos(cita.precio)) {
+    return {
+      codigo: 400,
+      mensaje: `El valor no corresponde al precio del servicio (${formatoPrecio(cita.precio)})`
+    };
+  }
+
+  if (!METODOS_PAGO.includes(metodoPago)) {
+    return { codigo: 400, mensaje: `Elige el método de pago: ${METODOS_PAGO.join(', ')}` };
+  }
+
+  return null;
+};
+
+// Consultar todas las citas para el panel administrativo (las más recientes primero)
 router.get(
   '/admin',
   verificarToken,
   soloAdministrador,
   async (req, res) => {
     try {
-      const resultado = await pool.query(`
-        SELECT
-          c.id_cita,
-          cl.nombre AS cliente,
-          b.nombre AS barbero,
-          s.nombre AS servicio,
-          s.precio,
-          to_char(c.fecha, 'YYYY-MM-DD') AS fecha,
-          to_char(c.hora_inicio, 'HH24:MI') AS hora_inicio,
-          to_char(c.hora_fin, 'HH24:MI') AS hora_fin,
-          c.estado
-        FROM citas c
-        JOIN usuarios cl ON cl.id_usuario = c.id_cliente
-        JOIN usuarios b ON b.id_usuario = c.id_barbero
-        JOIN servicios s ON s.id_servicio = c.id_servicio
-        ORDER BY c.fecha DESC, c.hora_inicio DESC
-      `);
+      const resultado = await pool.query(
+        `${SELECT_CITA_ADMIN} ORDER BY c.fecha DESC, c.hora_inicio DESC`
+      );
 
       return res.status(200).json({
-        citas: resultado.rows
+        citas: resultado.rows.map(formatearCitaAdmin)
       });
 
     } catch (error) {
@@ -285,7 +415,9 @@ router.get(
 );
 
 
-// Marcar una cita como atendida
+// Marcar una cita como atendida (HU-14).
+// Antes se verifica que la cita exista y esté reservada (HU-15);
+// después ya no se puede modificar ni cancelar (HU-13).
 router.patch(
   '/admin/:id/atendida',
   verificarToken,
@@ -300,39 +432,83 @@ router.patch(
         });
       }
 
+      // HU-15: verificar la cita antes de marcarla
+      const problema = problemaParaAtender(await buscarCitaAdmin(id));
+
+      if (problema) {
+        return res.status(problema.codigo).json({
+          mensaje: problema.mensaje
+        });
+      }
+
+      // "AND estado = 'Reservada'" evita marcarla si cambió entre la verificación y este paso
       const resultado = await pool.query(
         `UPDATE citas
          SET estado = 'Atendida'
          WHERE id_cita = $1
            AND estado = 'Reservada'
-         RETURNING id_cita, estado`,
+         RETURNING id_cita`,
         [Number(id)]
       );
 
       if (resultado.rows.length === 0) {
-        const existente = await pool.query(
-          'SELECT estado FROM citas WHERE id_cita = $1',
-          [Number(id)]
-        );
+        const cambio = problemaParaAtender(await buscarCitaAdmin(id));
 
-        if (existente.rows.length === 0) {
-          return res.status(404).json({
-            mensaje: 'La cita no existe'
-          });
-        }
-
-        return res.status(409).json({
-          mensaje: `No se puede marcar como atendida. Estado actual: ${existente.rows[0].estado}`
+        return res.status(cambio?.codigo ?? 409).json({
+          mensaje: cambio?.mensaje ?? 'La cita cambió de estado. Actualiza la lista'
         });
       }
 
       return res.status(200).json({
         mensaje: 'La cita fue marcada como atendida correctamente',
-        cita: resultado.rows[0]
+        cita: await buscarCitaAdmin(id)
       });
 
     } catch (error) {
       return responderError(res, error, 'marcando cita como atendida');
+    }
+  }
+);
+
+
+// Registrar el pago de una cita atendida (HU-16):
+// una sola vez, por el precio del servicio y con un método de pago válido
+router.post(
+  '/admin/:id/pago',
+  verificarToken,
+  soloAdministrador,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { valor, metodo_pago } = req.body ?? {};
+
+      if (!idValido(id)) {
+        return res.status(400).json({
+          mensaje: 'El identificador de la cita no es válido'
+        });
+      }
+
+      const problema = problemaParaPagar(await buscarCitaAdmin(id), valor, metodo_pago);
+
+      if (problema) {
+        return res.status(problema.codigo).json({
+          mensaje: problema.mensaje
+        });
+      }
+
+      await pool.query(
+        `INSERT INTO pagos (id_cita, valor, metodo_pago, id_administrador)
+         VALUES ($1, $2, $3, $4)`,
+        [Number(id), String(valor).trim(), metodo_pago, req.usuario.id_usuario]
+      );
+
+      return res.status(201).json({
+        mensaje: 'Pago registrado correctamente',
+        cita: await buscarCitaAdmin(id)
+      });
+
+    } catch (error) {
+      return responderError(res, error, 'registrando pago');
     }
   }
 );
@@ -574,6 +750,13 @@ router.patch('/:id/cancelar', async (req, res) => {
     if (!cita) {
       return res.status(404).json({
         mensaje: 'La cita no existe'
+      });
+    }
+
+    // HU-13: tampoco se puede cancelar una cita que ya fue atendida
+    if (cita.estado === 'Atendida') {
+      return res.status(409).json({
+        mensaje: 'No puedes cancelar una cita que ya fue atendida'
       });
     }
 
